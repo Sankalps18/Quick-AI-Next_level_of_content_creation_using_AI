@@ -3,11 +3,35 @@ import { clerkClient } from "@clerk/express";
 import { sql } from "../configs/db.js";
 import axios from "axios";
 import { v2 as cloudinary } from "cloudinary";
+import fs from "fs";
+import { PDFParse } from "pdf-parse";
+
 
 const AI = new OpenAI({
   apiKey: process.env.GEMINI_API_KEY,
   baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
 });
+
+const getAIErrorResponse = (error) => {
+  const message = error.message || "";
+  const status =
+    error.status ||
+    error.response?.status ||
+    (message.includes("429") ? 429 : 500);
+
+  if (status === 429) {
+    return {
+      status,
+      message:
+        "AI provider rate limit or quota reached. Wait a minute and try again, or check your Gemini API quota/billing.",
+    };
+  }
+
+  return {
+    status,
+    message: message || "AI request failed.",
+  };
+};
 
 export const generateArticle = async (req, res) => {
   try {
@@ -31,7 +55,7 @@ export const generateArticle = async (req, res) => {
     }
 
     const response = await AI.chat.completions.create({
-      model: process.env.GEMINI_MODEL || "gemini-3.5-flash",
+      model: process.env.GEMINI_MODEL || "gemini-2.5-flash-lite",
       messages: [
         {
           role: "user",
@@ -57,11 +81,12 @@ export const generateArticle = async (req, res) => {
 
     res.json({ success: true, content });
   } catch (error) {
+    const aiError = getAIErrorResponse(error);
     console.log(error);
-    res.status(error.status || 500).json({
+    res.status(aiError.status).json({
       success: false,
-      message: error.message,
-      status: error.status,
+      message: aiError.message,
+      status: aiError.status,
       code: error.code,
     });
   }
@@ -82,7 +107,7 @@ export const generateBlogTitle = async (req, res) => {
     }
 
     const response = await AI.chat.completions.create({
-      model: process.env.GEMINI_MODEL || "gemini-3.5-flash",
+      model: process.env.GEMINI_MODEL || "gemini-2.5-flash-lite",
       messages: [
         {
           role: "user",
@@ -108,8 +133,9 @@ export const generateBlogTitle = async (req, res) => {
 
     res.json({ success: true, content });
   } catch (error) {
+    const aiError = getAIErrorResponse(error);
     console.log(error.message);
-    res.json({ success: false, message: error.message });
+    res.status(aiError.status).json({ success: false, message: aiError.message });
   }
 };
 
@@ -219,3 +245,115 @@ export const generateImage = async (req, res) => {
   }
 };
 
+export const removeImageBackground = async (req, res) => {
+  try {
+    const { userId } = req.auth();
+    const image = req.file;
+    const plan = req.plan;
+
+    if (plan !== "premium") {
+      return res.json({
+        succes: false,
+        message: "This feature is only available for premium subscriptions",
+      });
+    }
+
+    const { secure_url } = await cloudinary.uploader.upload(image.path, {
+      transformation: [
+        {
+          effect: "background_removal",
+          background_removal: "remove_the_background",
+        },
+      ],
+    });
+
+    await sql` INSERT INTO creations (user_id, prompt, content, type) VALUES (${userId}, 'Remove background from image', ${secure_url}, 'image') `;
+
+    res.json({ success: true, content: secure_url });
+  } catch (error) {
+    console.log(error.message);
+    res.json({ success: false, message: error.message });
+  }
+};
+
+export const removeImageObject = async (req, res) => {
+  try {
+    const { userId } = req.auth();
+    const { object } = req.body;
+    const image = req.file;
+    const plan = req.plan;
+
+    if (plan !== "premium") {
+      return res.json({
+        succes: false,
+        message: "This feature is only available for premium subscriptions",
+      });
+    }
+
+    const { public_id } = await cloudinary.uploader.upload(image.path);
+
+    const imageUrl = cloudinary.url(public_id, {
+      transformation: [{ effect: `gen_remove:${object}` }],
+      resource_type: "image",
+    });
+
+    await sql` INSERT INTO creations (user_id, prompt, content, type) VALUES (${userId}, ${`Removed ${object} from image`}, ${imageUrl}, 'image') `;
+
+    res.json({ success: true, content: imageUrl });
+  } catch (error) {
+    console.log(error.message);
+    res.json({ success: false, message: error.message });
+  }
+};
+
+
+export const resumeReview = async (req, res) => {
+  try {
+    const { userId } = req.auth();
+    const resume = req.file;
+    const plan = req.plan;
+
+    if (plan !== "premium") {
+      return res.json({
+        succes: false,
+        message: "This feature is only available for premium subscriptions",
+      });
+    }
+
+    if (resume.size > 5 * 1024 * 1024) {
+      return res.json({
+        success: false,
+        message: "Resume file size exceeds allowed size (5MB).",
+      });
+    }
+
+    const dataBuffer = fs.readFileSync(resume.path);
+    const parser = new PDFParse({ data: dataBuffer });
+    const pdfData = await parser.getText();
+    await parser.destroy();
+
+    const prompt = `Review the following resume and provide constructive feedback on its strengths, 
+    weaknesses, and areas for improvement. Resume Content:\n\n${pdfData.text}`;
+
+    const response = await AI.chat.completions.create({
+      model: process.env.GEMINI_MODEL || "gemini-2.5-flash-lite",
+      messages: [
+        { 
+          role: "user", 
+          content: prompt 
+        }
+      ],
+      temperature: 0.7,
+      max_tokens: 1000,
+    });
+
+    const content = response.choices[0].message.content;
+
+    await sql` INSERT INTO creations (user_id, prompt, content, type) VALUES (${userId}, 'Review the uploaded resume', ${content}, 'resume-review') `;
+
+    res.json({ success: true, content });
+  } catch (error) {
+    console.log(error.message);
+    res.json({ success: false, message: error.message });
+  }
+};
